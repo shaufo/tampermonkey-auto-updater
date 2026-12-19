@@ -21,8 +21,9 @@ const TM_ID = 'dhdgffkkebhmkfjojejmpbldmpobfkfo';
 const HOST = 'com.tampermonkey.update_helper';
 const ALARM = 'tm-auto-update';
 const DASHBOARD_URL = `chrome-extension://${TM_ID}/options.html#nav=installed`;
-const DEFAULT_SETTINGS = { enabled: true, intervalMinutes: 60, includeModified: false };
+const DEFAULT_SETTINGS = { enabled: true, mode: 'interval', intervalMinutes: 60, dailyTime: '08:00', includeModified: false };
 const VALID_INTERVALS = [15, 30, 60, 180, 360, 720, 1440];
+const DAILY_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const ASK_WAIT_QUIET_MS = 2500;
 const ASK_WAIT_MIN_MS = 1200;
 const ASK_WAIT_MAX_MS = 30000;
@@ -154,22 +155,56 @@ function nativeErrorMessage(res) {
 
 async function getSettings() {
   const data = await chrome.storage.local.get('settings');
-  return { ...DEFAULT_SETTINGS, ...(data.settings || {}) };
+  const stored = data.settings || {};
+  const settings = { ...DEFAULT_SETTINGS, ...stored };
+  if (stored.mode !== 'interval' && stored.mode !== 'daily') {
+    // Legacy data: v1.1.x stored only intervalMinutes; the daily-only build stored only dailyTime.
+    settings.mode = stored.intervalMinutes === undefined && stored.dailyTime !== undefined ? 'daily' : 'interval';
+  }
+  return settings;
 }
 
-async function configureAlarm(settings) {
+function parseDailyTime(value) {
+  const match = DAILY_TIME_RE.exec(String(value || '').trim());
+  if (!match) return null;
+  return { hours: Number(match[1]), minutes: Number(match[2]) };
+}
+
+function normalizeDailyTime(value) {
+  return parseDailyTime(value) ? String(value).trim() : DEFAULT_SETTINGS.dailyTime;
+}
+
+// Local-clock next occurrence of HH:MM strictly after `timestamp`.
+function nextDailyRun(timestamp, dailyTime) {
+  const parsed = parseDailyTime(dailyTime) || parseDailyTime(DEFAULT_SETTINGS.dailyTime);
+  const next = new Date(timestamp);
+  next.setHours(parsed.hours, parsed.minutes, 0, 0);
+  if (next.getTime() <= timestamp) next.setDate(next.getDate() + 1);
+  return next.getTime();
+}
+
+// mode 'interval': periodic alarm every N minutes (as in v1.1.x).
+// mode 'daily': a one-shot alarm at the next local HH:MM; when it fires, the
+// alarm listener schedules the following day's alarm.
+async function configureAlarm(settings, afterTs = Date.now()) {
   const existing = await chrome.alarms.get(ALARM).catch(() => null);
   if (!settings.enabled) {
     if (existing) await chrome.alarms.clear(ALARM);
     return;
   }
+  if (settings.mode === 'daily') {
+    const next = nextDailyRun(afterTs, normalizeDailyTime(settings.dailyTime));
+    if (existing && existing.periodInMinutes === undefined && existing.scheduledTime === next) return;
+    if (existing) await chrome.alarms.clear(ALARM);
+    await chrome.alarms.create(ALARM, { when: next });
+    return;
+  }
   const period = VALID_INTERVALS.includes(Number(settings.intervalMinutes))
     ? Number(settings.intervalMinutes)
     : DEFAULT_SETTINGS.intervalMinutes;
-  if (!existing || existing.periodInMinutes !== period) {
-    if (existing) await chrome.alarms.clear(ALARM);
-    await chrome.alarms.create(ALARM, { delayInMinutes: period, periodInMinutes: period });
-  }
+  if (existing && existing.periodInMinutes === period) return;
+  if (existing) await chrome.alarms.clear(ALARM);
+  await chrome.alarms.create(ALARM, { delayInMinutes: period, periodInMinutes: period });
 }
 
 async function updateSettings(patch) {
@@ -177,12 +212,25 @@ async function updateSettings(patch) {
   const next = { ...current };
   if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled;
   if (typeof patch.includeModified === 'boolean') next.includeModified = patch.includeModified;
+  if (patch.mode !== undefined) {
+    if (patch.mode !== 'interval' && patch.mode !== 'daily') {
+      return { ok: false, error: '不支持的检查方式。' };
+    }
+    next.mode = patch.mode;
+  }
   if (patch.intervalMinutes !== undefined) {
     const interval = Number(patch.intervalMinutes);
     if (!VALID_INTERVALS.includes(interval)) {
       return { ok: false, error: '不支持的检查频率。' };
     }
     next.intervalMinutes = interval;
+  }
+  if (patch.dailyTime !== undefined) {
+    const dailyTime = String(patch.dailyTime || '').trim();
+    if (!parseDailyTime(dailyTime)) {
+      return { ok: false, error: '时间格式无效，请使用 24 小时制 HH:MM。' };
+    }
+    next.dailyTime = dailyTime;
   }
   await chrome.storage.local.set({ settings: next });
   await configureAlarm(next);
@@ -1084,13 +1132,15 @@ async function getStatus() {
   const settings = await getSettings();
   const tampermonkey = await getTampermonkeyInfo();
   const data = await chrome.storage.local.get('lastReport');
+  const alarm = await chrome.alarms.get(ALARM).catch(() => null);
   return {
     ok: true,
     settings,
     tampermonkey,
     running: Boolean(scanPromise),
     activeScan: activeScanState,
-    report: data.lastReport || null
+    report: data.lastReport || null,
+    nextRunAt: settings.enabled && alarm ? alarm.scheduledTime : null
   };
 }
 
@@ -1139,19 +1189,34 @@ async function recoverStaleScan() {
   } catch (_) { /* ignore */ }
 }
 
+async function handleStartup() {
+  const settings = await getSettings();
+  const existing = await chrome.alarms.get(ALARM).catch(() => null);
+  const now = Date.now();
+  // In daily mode a persisted alarm whose time passed while the browser was
+  // closed means the daily run was missed: reschedule and run one catch-up scan.
+  const missed = Boolean(settings.enabled && settings.mode === 'daily' && existing && existing.scheduledTime <= now);
+  await configureAlarm(settings, now);
+  if (missed) await startScan('alarm');
+}
+
 chrome.runtime.onInstalled.addListener(() => {
-  getSettings().then(configureAlarm).catch((err) => log('onInstalled alarm error', err));
+  getSettings().then((settings) => configureAlarm(settings)).catch((err) => log('onInstalled alarm error', err));
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  getSettings().then(configureAlarm).catch((err) => log('onStartup alarm error', err));
+  handleStartup().catch((err) => log('onStartup alarm error', err));
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (!alarm || alarm.name !== ALARM) return;
-  getSettings().then((settings) => {
-    if (settings.enabled) return startScan('alarm');
-    return null;
+  getSettings().then(async (settings) => {
+    if (!settings.enabled) return null;
+    // Daily mode uses a one-shot alarm, cleared once fired: schedule tomorrow's run first.
+    if (settings.mode === 'daily') {
+      await configureAlarm(settings, Math.max(Date.now(), (alarm.scheduledTime || 0) + 1000));
+    }
+    return startScan('alarm');
   }).catch((err) => log('alarm scan error', err));
 });
 

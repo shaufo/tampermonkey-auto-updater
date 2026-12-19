@@ -44,6 +44,9 @@ const els = {
   enabledToggle: $('enabledToggle'),
   autoHint: $('autoHint'),
   intervalSelect: $('intervalSelect'),
+  dailyTimeGroup: $('dailyTimeGroup'),
+  dailyTimeInput: $('dailyTimeInput'),
+  scheduleHint: $('scheduleHint'),
   protectToggle: $('protectToggle'),
   scanBtn: $('scanBtn'),
   scanIcon: $('scanIcon'),
@@ -91,6 +94,9 @@ function formatTime(ts) {
     hour12: false
   });
   if (date.toDateString() === now.toDateString()) return '今天 ' + time;
+  const tomorrow = new Date(now);
+  tomorrow.setDate(now.getDate() + 1);
+  if (date.toDateString() === tomorrow.toDateString()) return '明天 ' + time;
   const day = date.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' });
   return day + ' ' + time;
 }
@@ -298,14 +304,28 @@ function renderProgress(scan) {
 }
 
 function render() {
-  const settings = state.settings || { enabled: true, intervalMinutes: 60, includeModified: false };
+  const settings = state.settings || { enabled: true, mode: 'interval', intervalMinutes: 60, dailyTime: '08:00', includeModified: false };
+  const mode = settings.mode === 'daily' ? 'daily' : 'interval';
+  document.body.dataset.mode = mode;
+  const interval = INTERVAL_LABELS[settings.intervalMinutes] ? Number(settings.intervalMinutes) : 60;
+  const dailyTime = settings.dailyTime || '08:00';
   els.enabledToggle.checked = Boolean(settings.enabled);
-  els.intervalSelect.value = String(settings.intervalMinutes);
+  els.intervalSelect.value = mode === 'daily' ? 'daily' : String(interval);
   els.intervalSelect.disabled = !settings.enabled;
+  els.dailyTimeGroup.hidden = mode !== 'daily';
+  els.dailyTimeInput.value = dailyTime;
+  els.dailyTimeInput.disabled = !settings.enabled;
   els.protectToggle.checked = !settings.includeModified;
-  els.autoHint.textContent = settings.enabled
-    ? '每 ' + (INTERVAL_LABELS[settings.intervalMinutes] || settings.intervalMinutes + ' 分钟') + '自动检查一次'
-    : '自动检查已关闭，仍可手动检查';
+  if (settings.enabled) {
+    const base = mode === 'daily'
+      ? '每天 ' + dailyTime + ' 自动检查一次'
+      : '每 ' + INTERVAL_LABELS[interval] + '自动检查一次';
+    els.autoHint.textContent = state.nextRunAt ? base + ' · 下次 ' + formatTime(state.nextRunAt) : base;
+    els.scheduleHint.textContent = '每天到点自动检查一次';
+  } else {
+    els.autoHint.textContent = '自动检查已关闭，仍可手动检查';
+    els.scheduleHint.textContent = '仅自动检查开启时生效';
+  }
 
   const tm = state.tampermonkey;
   els.tmPill.classList.remove('pill-ok', 'pill-warn', 'pill-bad', 'pill-muted');
@@ -403,7 +423,18 @@ function bindEvents() {
     saveSettings({ enabled: els.enabledToggle.checked });
   });
   els.intervalSelect.addEventListener('change', () => {
-    saveSettings({ intervalMinutes: Number(els.intervalSelect.value) });
+    const value = els.intervalSelect.value;
+    if (value === 'daily') saveSettings({ mode: 'daily' });
+    else saveSettings({ mode: 'interval', intervalMinutes: Number(value) });
+  });
+  els.dailyTimeInput.addEventListener('change', () => {
+    const value = els.dailyTimeInput.value;
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) {
+      showToast('请选择有效的更新时间（24 小时制 HH:MM）', true);
+      render();
+      return;
+    }
+    saveSettings({ dailyTime: value });
   });
   els.protectToggle.addEventListener('change', () => {
     saveSettings({ includeModified: !els.protectToggle.checked });
