@@ -1,0 +1,13 @@
+# Local test harness and temporary files
+.tmp/
+*.log
+*.bak
+
+# Release archives are attached to GitHub Releases
+*.zip
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
