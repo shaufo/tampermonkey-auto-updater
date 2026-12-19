@@ -27,8 +27,10 @@ const DAILY_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const ASK_WAIT_QUIET_MS = 2500;
 const ASK_WAIT_MIN_MS = 1200;
 const ASK_WAIT_MAX_MS = 30000;
-const WORKER_RENDER_SETTLE_MS = 800;
-const WORKER_FOCUS_SETTLE_MS = 400;
+const WORKER_RENDER_SETTLE_MS = 300;
+// Chrome rejects `state: 'minimized'` together with bounds, so the worker is
+// created minimised without bounds and moved to this rectangle when shown.
+const WORKER_BOUNDS = { left: 40, top: 40, width: 1000, height: 720 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (...args) => console.log('[TM 更新助手]', ...args);
@@ -412,6 +414,17 @@ async function relocateAskTab(tabId, state) {
   const sourceWindowId = tab.windowId;
   const previousTabId = state.activeTabsByWindow.get(sourceWindowId) || null;
 
+  // Tampermonkey opens the prompt as the active tab of the user's window.
+  // Hand the user's tab straight back (the prompt keeps loading in the
+  // background), so the page they were viewing is never replaced for the
+  // whole page-load duration.
+  if (tab.active) {
+    await chrome.tabs.update(tabId, { active: false }).catch(() => {});
+    if (previousTabId && previousTabId !== tabId) {
+      await chrome.tabs.update(previousTabId, { active: true }).catch(() => {});
+    }
+  }
+
   // Let the prompt finish loading while it is still in a normal visible
   // window (even if only briefly): Chrome only builds the page accessibility
   // tree for a tab that has actually rendered. Moving it to the minimised
@@ -486,14 +499,14 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
 });
 
 async function createWorkerWindow() {
+  // Created minimised so the window never flashes on screen before the first
+  // (short) warm-up pulse. Chrome forbids combining state 'minimized' with
+  // left/top/width/height ("Invalid value for state").
   const win = await chrome.windows.create({
     url: DASHBOARD_URL,
     focused: false,
-    type: 'normal',
-    left: 40,
-    top: 40,
-    width: 1000,
-    height: 720
+    state: 'minimized',
+    type: 'normal'
   });
   const tabs = await chrome.tabs.query({ windowId: win.id });
   const dashboard = tabs.find(isDashboardTab) || tabs[0] || (win.tabs && win.tabs[0]);
@@ -507,41 +520,36 @@ async function createWorkerWindow() {
 async function warmWorkerForCheck(ctx) {
   const worker = ctx.worker;
   // UI Automation exposes a Chrome page tree only after the window has had a
-  // real focus event at least once. This is the one brief foreground switch.
+  // real focus event at least once. Keep that foreground pulse as short as
+  // possible: restore + reload the dashboard immediately, hide the window as
+  // soon as the page is complete, and let the helper's retry loop wait for the
+  // table to become readable.
   ctx.focusTouched = true;
-  await chrome.windows.update(worker.windowId, { focused: true, state: 'normal' });
-  let tab = await waitForDashboardReady(worker.dashboardTabId);
+  await chrome.windows.update(worker.windowId, { focused: true, state: 'normal', ...WORKER_BOUNDS });
+  await chrome.tabs.reload(worker.dashboardTabId).catch(() => {});
+  const tab = await waitForDashboardReady(worker.dashboardTabId);
   if (!tab) throw new ScanError('WORKER_FAILED', '后台 Tampermonkey 面板加载超时。');
-  // A fresh reload follows immediately; no need to wait for the first paint.
-  await sleep(120);
-
-  // Reload while the worker is focused so the "before" versions are fresh.
-  await chrome.tabs.reload(worker.dashboardTabId);
-  tab = await waitForDashboardReady(worker.dashboardTabId);
-  if (!tab) throw new ScanError('WORKER_FAILED', '后台 Tampermonkey 面板刷新超时。');
   await sleep(WORKER_RENDER_SETTLE_MS);
-
   await chrome.windows.update(worker.windowId, { state: 'minimized' });
+
+  // Make the user's Chrome window Chrome's "last focused" window so
+  // Tampermonkey opens any new prompt there (it is deactivated on creation and
+  // moved into the worker right away), then give the OS foreground straight
+  // back to whatever app the user was using.
   if (ctx.origin) {
-    // Make the user's Chrome window Chrome's "last focused" window so
-    // Tampermonkey opens any new prompt there, where it can render normally.
-    // Immediately give the OS foreground back to whatever app the user was
-    // using: Chrome keeps the last-focused window internally even while the
-    // app is in the background, and the prompt will load unseen behind it.
     await chrome.windows.update(ctx.origin.windowId, { focused: true }).catch((err) => {
       log('could not refocus origin window after warm-up', err);
     });
-    await sleep(120);
+    await sleep(40);
   }
   await restoreInitialForeground(ctx);
-  await sleep(WORKER_FOCUS_SETTLE_MS);
 }
 
 /*
- * A prompt that was opened while its source Chrome window was minimised may
- * never have painted, so its moved copy can be left without a UI Automation
- * document. Give that one prompt a brief real render in the worker window,
- * minimise again and restore the user's foreground app before retrying.
+ * A prompt that was opened in the minimised worker may never have painted, so
+ * its moved copy can be left without a UI Automation document. Give that one
+ * prompt a brief real render in the worker window, minimise again and restore
+ * the user's foreground app before retrying.
  */
 async function warmWorkerForPrompt(ctx, tab) {
   const worker = ctx.worker;
@@ -549,32 +557,24 @@ async function warmWorkerForPrompt(ctx, tab) {
   log('prompt document not available; briefly warming worker for prompt', tab.id);
   ctx.focusTouched = true;
   await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
-  await chrome.windows.update(worker.windowId, { focused: true, state: 'normal' });
+  await chrome.windows.update(worker.windowId, { focused: true, state: 'normal', ...WORKER_BOUNDS });
   await waitForTabComplete(tab.id, 3000);
   await sleep(WORKER_RENDER_SETTLE_MS);
   await chrome.windows.update(worker.windowId, { state: 'minimized' });
-  await sleep(180);
   await restoreInitialForeground(ctx);
-  await sleep(WORKER_FOCUS_SETTLE_MS);
 }
 
 async function reloadWorkerForRead(ctx, restoreFocus = true) {
   const worker = ctx.worker;
   await chrome.tabs.update(worker.dashboardTabId, { active: true }).catch(() => {});
   ctx.focusTouched = true;
-  await chrome.windows.update(worker.windowId, { focused: true, state: 'normal' });
-  let tab = await waitForDashboardReady(worker.dashboardTabId);
+  await chrome.windows.update(worker.windowId, { focused: true, state: 'normal', ...WORKER_BOUNDS });
+  await chrome.tabs.reload(worker.dashboardTabId).catch(() => {});
+  const tab = await waitForDashboardReady(worker.dashboardTabId);
   if (!tab) throw new ScanError('WORKER_FAILED', '后台 Tampermonkey 面板加载超时。');
-  await chrome.tabs.reload(worker.dashboardTabId);
-  tab = await waitForDashboardReady(worker.dashboardTabId);
-  if (!tab) throw new ScanError('WORKER_FAILED', '后台 Tampermonkey 面板刷新超时。');
   await sleep(WORKER_RENDER_SETTLE_MS);
   await chrome.windows.update(worker.windowId, { state: 'minimized' });
-  await sleep(180);
-  if (restoreFocus) {
-    await restoreInitialForeground(ctx);
-    await sleep(120);
-  }
+  if (restoreFocus) await restoreInitialForeground(ctx);
 }
 
 async function restoreInitialForeground(ctx) {
@@ -1103,7 +1103,9 @@ async function runScan(trigger, settings) {
     await cleanupWorker(ctx);
 
     if (origin) {
-      await chrome.tabs.update(origin.tabId, { active: true }).catch(() => {});
+      // Never yank the user back to the tab the scan started from: the tab
+      // they are on now is theirs. Only re-minimise the origin window if the
+      // warm-up had to restore it.
       if (ctx.originWasMinimized) {
         try { await chrome.windows.update(origin.windowId, { state: 'minimized' }); } catch (_) { /* ignore */ }
       }

@@ -13,7 +13,7 @@ namespace TampermonkeyUpdateHelper
 {
     internal static class Program
     {
-        private const string Version = "1.1.0";
+        private const string Version = "1.3.0";
         private const string TampermonkeyId = "dhdgffkkebhmkfjojejmpbldmpobfkfo";
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
         private static readonly string LogDirectory = Path.Combine(
@@ -379,9 +379,13 @@ namespace TampermonkeyUpdateHelper
                 {
                     // Invoking an element on the minimised worker briefly moves
                     // focus to a hidden render widget; put the user's previous
-                    // foreground window straight back.
-                    Thread.Sleep(80);
-                    RestoreForeground(previousForeground);
+                    // foreground window straight back. Skip the round-trip when
+                    // Windows did not actually change the foreground window.
+                    Thread.Sleep(40);
+                    if (GetForegroundWindow() != previousForeground)
+                    {
+                        RestoreForeground(previousForeground);
+                    }
                 }
                 Thread.Sleep(60);
             }
@@ -478,7 +482,7 @@ namespace TampermonkeyUpdateHelper
             try
             {
                 ((InvokePattern)invokePattern).Invoke();
-                Thread.Sleep(180);
+                Thread.Sleep(80);
             }
             catch (Exception ex)
             {
@@ -603,6 +607,10 @@ namespace TampermonkeyUpdateHelper
             }
             for (int attempt = 0; attempt < 3; attempt++)
             {
+                if (GetForegroundWindow() == previousForeground)
+                {
+                    return;
+                }
                 if (attempt > 0)
                 {
                     // Chrome was briefly active for warm-up. Windows may
@@ -611,14 +619,13 @@ namespace TampermonkeyUpdateHelper
                     TapAlt();
                 }
                 SetForegroundWindow(previousForeground);
-                Thread.Sleep(45);
-                if (GetForegroundWindow() == previousForeground)
-                {
-                    return;
-                }
+                Thread.Sleep(40);
             }
-            Log("foreground restore failed: current=" + GetForegroundWindow().ToInt64() +
-                " expected=" + previousForeground.ToInt64());
+            if (GetForegroundWindow() != previousForeground)
+            {
+                Log("foreground restore failed: current=" + GetForegroundWindow().ToInt64() +
+                    " expected=" + previousForeground.ToInt64());
+            }
         }
 
         private static void TapAlt()
